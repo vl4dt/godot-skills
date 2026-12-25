@@ -4,6 +4,10 @@
 
 A complete, distributable, open-source skill package providing domain knowledge, best practices, and patterns for Godot 4.x game development with full Godot 4.7 feature coverage. Compatible with pi-agent and 30+ other coding agents via the [Agent Skills Open Standard](https://agentskills.io).
 
+## Why I built this
+
+AI coding agents write Godot code from stale training data: pre-4.7 APIs, invented nodes, patterns that changed years ago. Every Godot project started by correcting the agent ate my time. So I distilled verified, current Godot 4.x knowledge — including full 4.7 coverage — into an installable skill package (Agent Skills Open Standard), so any coding agent begins every Godot project with the right fundamentals instead of guessing.
+
 ## Quick Start
 
 ### Install in pi-agent
