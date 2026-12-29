@@ -1,0 +1,10 @@
+# OpenAI / Codex CLI extension for godot-pck-encryption
+# Safely ignored by other agents per Agent Skills Open Standard
+# Codex reads interface (UI metadata), policy and dependencies from this file.
+
+interface:
+  display_name: "Godot PCK Encryption"
+  short_description: "PCK encryption for Godot 4.x exports"
+
+policy:
+  allow_implicit_invocation: true

@@ -33,30 +33,36 @@ Patterns for game audio implementation.
 Godot provides separate nodes for 2D and 3D audio:
 
 ```gdscript
-# 2D audio — attached near the sound source
-# AudioStreamPlayer2D (auto-pans based on position relative to AudioListener2D)
+# 2D audio — pans and attenuates by distance to the screen center
+# (or to the current AudioListener2D)
 var sfx_player = AudioStreamPlayer2D.new()
 sfx_player.stream = preload("res://sounds/footstep.ogg")
 add_child(sfx_player)
 sfx_player.play()
 
-# 3D audio — auto-attenuates and pans based on distance to AudioListener3D
+# 3D audio — attenuates and pans by distance to the current camera (or AudioListener3D)
 var sfx_player_3d = AudioStreamPlayer3D.new()
 sfx_player_3d.stream = preload("res://sounds/explosion.ogg")
-sfx_player_3d.unit_size = 1.0  # Meters per audio unit
+sfx_player_3d.unit_size = 10.0  # Higher values keep the sound audible further away
 add_child(sfx_player_3d)
 sfx_player_3d.play()
 ```
 
 ### AudioListener Placement
 
-```gdscript
-# Camera typically has AudioListener3D as a child
-# The camera's position determines where the "ears" are in 3D space
-$Camera3D.add_child(AudioListener3D.new())
+The current camera is the listener by default. Add a listener only when the "ears" should be
+somewhere else — for example on the player in a third-person game:
 
-# For 2D, attach to the main camera or viewport center
-$Camera2D.add_child(AudioListener2D.new())
+```gdscript
+# 3D: hear from the player instead of the camera
+var listener := AudioListener3D.new()
+$Player.add_child(listener)
+listener.make_current()
+
+# 2D works the same way with AudioListener2D
+var listener_2d := AudioListener2D.new()
+$Player2D.add_child(listener_2d)
+listener_2d.make_current()
 ```
 
 ## Bus Mixing
@@ -64,34 +70,28 @@ $Camera2D.add_child(AudioListener2D.new())
 Route audio through buses for independent volume/effects control:
 
 ```gdscript
-# Configure buses via code (or use Project Settings → Audio)
+# Create buses in the editor's Audio panel (saved as default_bus_layout.tres),
+# then adjust them from code:
 func setup_audio_buses() -> void:
-    var bus_count = AudioServer.bus_count
-
     # Find bus index by name
     var music_bus = AudioServer.get_bus_index("Music")
     var sfx_bus = AudioServer.get_bus_index("SFX")
     var ambient_bus = AudioServer.get_bus_index("Ambient")
 
-    # Set volume (linear, not dB)
+    # Volumes are in dB; convert from a linear 0..1 slider value
     AudioServer.set_bus_volume_db(music_bus, linear_to_db(0.7))
     AudioServer.set_bus_volume_db(sfx_bus, linear_to_db(1.0))
     AudioServer.set_bus_volume_db(ambient_bus, linear_to_db(0.5))
 
     # Mute individual buses
     AudioServer.set_bus_mute(sfx_bus, false)
-
-    # Solo for debugging
-    AudioServer.set_bus_solo(music_bus, true)
 ```
 
 ### Per-Player Bus Assignment
 
 ```gdscript
-# Assign a player node to a specific bus
-$AudioStreamPlayer.bus = "SFX"  # By name
-# Or by index:
-$AudioStreamPlayer.bus = AudioServer.get_bus_index("SFX")
+# Assign a player node to a specific bus — the property takes the bus name
+$AudioStreamPlayer.bus = &"SFX"
 ```
 
 ## Spatial Audio (3D)
@@ -122,11 +122,14 @@ func explode() -> void:
 |-------|----------|
 | `ATTENUATION_DISABLED` | UI sounds, non-spatial audio in 3D scenes |
 | `ATTENUATION_INVERSE_DISTANCE` | Default — realistic falloff |
-| `ATTENUATION_LINEAR_DISTANCE` | Linear volume drop with distance |
+| `ATTENUATION_INVERSE_SQUARE_DISTANCE` | Steeper falloff, sounds fade quickly |
+| `ATTENUATION_LOGARITHMIC` | Gentle falloff for large spaces |
 
 ## Sound Effect Randomization
 
-Avoid the "machine gun" effect by randomizing pitch and playback:
+Avoid the "machine gun" effect by randomizing pitch and playback. Without code: assign an
+`AudioStreamRandomizer` (random clip, pitch and volume) as the stream and raise the player's
+`max_polyphony` so overlapping plays don't cut each other off. With a pool:
 
 ```gdscript
 class_name SFXPool extends Node
@@ -181,7 +184,7 @@ func _ready() -> void:
     _next_player.bus = "Music"
     add_child(_next_player)
 
-func play(track: AudioStream, fade_in: bool = true) -> void:
+func play(track: AudioStream) -> void:
     if _current_player.stream == track and _current_player.playing:
         return
 
@@ -190,8 +193,8 @@ func play(track: AudioStream, fade_in: bool = true) -> void:
     _next_player.volume_db = -80.0  # Effectively silent
     _next_player.play()
 
-    # Crossfade
-    var tween = create_tween()
+    # Crossfade: both fades run at the same time
+    var tween = create_tween().set_parallel(true)
     if _current_player.playing:
         tween.tween_method(_set_current_volume, 0.0, -80.0, FADE_DURATION)
     tween.tween_method(_set_next_volume, -80.0, 0.0, FADE_DURATION)
@@ -229,33 +232,40 @@ func stop(fade_out: bool = true) -> void:
 ### Subtitle/SRT Sync
 
 ```gdscript
-class_name DialogueAudio extends AudioStreamPlayer
+# subtitle_cue.gd
+class_name SubtitleCue
+extends Resource
+
+@export var time: float = 0.0
+@export_multiline var text: String = ""
+```
+
+```gdscript
+class_name DialogueAudio
+extends AudioStreamPlayer
 
 signal subtitle_shown(text: String)
-signal subtitle_hidden()
 
 @export var subtitles: Array[SubtitleCue] = []
+
 var _active_cue_index: int = -1
 
-class_name SubtitleCue extends RefCounted
-    var time: float = 0.0
-    var text: String = ""
 
-func play() -> void:
-    super.play()
+func play_with_subtitles() -> void:
     _active_cue_index = -1
+    play()
+
 
 func _process(_delta: float) -> void:
     if not playing:
         return
-    var elapsed = get_playback_position()
+    var elapsed := get_playback_position()
     while _active_cue_index + 1 < subtitles.size():
-        var cue = subtitles[_active_cue_index + 1]
-        if elapsed >= cue.time:
-            _active_cue_index += 1
-            subtitle_shown.emit(cue.text)
-        else:
+        var cue := subtitles[_active_cue_index + 1]
+        if elapsed < cue.time:
             break
+        _active_cue_index += 1
+        subtitle_shown.emit(cue.text)
 ```
 
 ### Audio Cues for Visually Impaired Players
@@ -263,36 +273,15 @@ func _process(_delta: float) -> void:
 ```gdscript
 # Emit directional audio cues for important events
 func play_directional_cue(direction: Vector3, sound: AudioStream) -> void:
-    var player = AudioStreamPlayer3D.new()
+    var player := AudioStreamPlayer3D.new()
     player.stream = sound
-    player.unit_size = 1.0
     player.max_distance = 20.0
-    # Position relative to listener
-    player.global_position = $AudioListener3D.global_position + direction.normalized() * 2.0
     add_child(player)
+    # Place the sound two meters from the listener in the given direction
+    var ears := get_viewport().get_camera_3d().global_position
+    player.global_position = ears + direction.normalized() * 2.0
     player.play()
 
     # Auto-cleanup after sound ends
-    player.finished.connect(func(): player.queue_free())
+    player.finished.connect(player.queue_free)
 ```
-
-## Godot 4.7 Audio Notes
-
-- **AudioServer** — Improved bus effect chain for real-time DSP processing
-- **Vorbis/Opus** — Opus codec support for higher quality at lower bitrates
-- **Spatial audio** — Enhanced HRTF filtering for headphone-based 3D audio
-
-## MCP Bridge Tools (Optional — Live Editor Integration)
-
-When the MCP bridge is running (Phase 2), these tools can inspect and modify your project live:
-
-- **`script_read`** / **`script_edit`** — Read and modify audio scripts
-- **`project_info`** — Check configured audio buses and settings
-
-> **Note:** MCP tools require the Godot editor to be running with the MCP plugin enabled. Skills work independently without the bridge.
-
-## References
-
-- [Audio Bus Configuration](references/audio-buses.md)
-- [Spatial Audio Deep Dive](references/spatial-audio.md)
-- [Dynamic Music Patterns](references/dynamic-music.md)

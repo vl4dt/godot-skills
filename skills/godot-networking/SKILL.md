@@ -1,6 +1,6 @@
 ---
 name: godot-networking
-description: "Networking and multiplayer for Godot 4.x: Multiplayer API with RPC system, authority models (server-authoritative vs client-predictive), replication patterns (rpc(), rset(), rset_group()), connection management, lag compensation, and Steam Frame integration. Use when building multiplayer games, networked simulations, or online features in Godot."
+description: "Networking and multiplayer for Godot 4.x: high-level multiplayer API with @rpc annotations, authority models (server-authoritative vs client-predictive), state replication with MultiplayerSynchronizer and MultiplayerSpawner, connection management, and lag compensation. Use when building multiplayer games, networked simulations, or online features in Godot."
 license: MIT
 compatibility:
   - godot-4.0
@@ -20,110 +20,149 @@ metadata:
     - multiplayer
     - rpc
     - replication
-    - steam-frame
   created: 2026-06-20
 ---
 
 # Networking and Multiplayer for Godot 4.x
 
-Comprehensive patterns for multiplayer, RPC communication, and network synchronization in Godot 4.x.
+Patterns for multiplayer, RPC communication, and network synchronization with Godot 4's
+high-level multiplayer API. The runnable `examples/multiplayer-lobby` project uses them.
 
-## Multiplayer API (Godot 4.x RPC System)
+## Multiplayer API Basics
 
-### Setting Up Multiplayer
-
-```gdscript
-# In _ready(), set the peer and peer ID
-func _ready():
-    var peer = ENetMultiplayerPeer.new()
-    peer.create_client("127.0.0.1", 9000)
-    multiplayer.multiplayer_peer = peer
-    multiplayer.server_id = 1  # Server is always ID 1
-```
-
-### RPC Methods
+### Setting Up a Peer
 
 ```gdscript
-# Remote: Call only from non-owner
-@rpc("reliable", "call_remote")
-func rpc_move_player(position: Vector3):
-    global_position = position
+const PORT := 9000
+const MAX_PLAYERS := 16
 
-# Reliable RPC (ordered, guaranteed delivery)
-@rpc("reliable", "authority", "call_remote")
-func rpc_take_damage(amount: int, source_id: int):
-    health -= amount
-    if health <= 0:
-        rpc("rpc_die", source_id)
 
-# Unreliable RPC (faster, may drop packets — good for position updates)
-@rpc("unreliable", "authority", "call_remote")
-func rpc_update_position(position: Vector3, rotation: float):
-    global_position = position
-    rotation_degrees = rotation
+func host() -> Error:
+	var peer := ENetMultiplayerPeer.new()
+	var err := peer.create_server(PORT, MAX_PLAYERS)
+	if err == OK:
+		multiplayer.multiplayer_peer = peer  # the server's peer id is always 1
+	return err
+
+
+func join(address: String) -> Error:
+	var peer := ENetMultiplayerPeer.new()
+	var err := peer.create_client(address, PORT)
+	if err == OK:
+		multiplayer.multiplayer_peer = peer  # connected_to_server fires once the handshake is done
+	return err
+
+
+func leave() -> void:
+	multiplayer.multiplayer_peer = null
 ```
 
-### RPC Reliability Options
+### RPC Annotations
 
-| Mode | Use Case |
-|------|----------|
-| `"reliable"` | Damage, state changes, game events |
-| `"unreliable"` | Position updates, player movement |
-| `"unreliable_ordered"` | Ordered but fast (chat messages) |
-| `"call_local"` | Only on the node owner |
-| `"call_remote"` | On all non-owner nodes |
-| `"call_authority"` | Only on the authority node |
+`@rpc(mode, sync, transfer_mode, transfer_channel)` — arguments may come in any order:
+
+| Argument | Values | Meaning |
+|----------|--------|---------|
+| mode | `"authority"` (default), `"any_peer"` | Who may call it: only the node's multiplayer authority, or any peer |
+| sync | `"call_remote"` (default), `"call_local"` | Whether the call also runs on the caller |
+| transfer_mode | `"reliable"`, `"unreliable"` (default), `"unreliable_ordered"` | Delivery guarantee |
+| transfer_channel | integer (default `0`) | Separate ordering channel |
+
+```gdscript
+# Only the authority (here: the server) may broadcast damage results.
+@rpc("authority", "call_local", "reliable")
+func apply_damage(amount: int) -> void:
+	health -= amount
+
+
+# Frequent, loss-tolerant updates.
+@rpc("authority", "unreliable_ordered")
+func sync_transform(new_position: Vector3, new_yaw: float) -> void:
+	global_position = new_position
+	rotation.y = new_yaw
+```
+
+### Calling RPCs
+
+```gdscript
+apply_damage.rpc(10)          # every peer (plus the caller with "call_local")
+apply_damage.rpc_id(1, 10)    # one peer by id; 1 is always the server
+rpc("apply_damage", 10)       # string form, same effect as apply_damage.rpc(10)
+```
+
+Inside an RPC, `multiplayer.get_remote_sender_id()` tells you who called it. Arguments must be
+plain data — objects are not sent unless you enable object decoding, so pass values, not
+`InputEvent` instances.
+
 ## Authority Models
 
 ### Server-Authoritative Model
 
-The server has final say on all game state. Clients send inputs, server validates and broadcasts results.
+The server has final say on all game state. Clients send inputs, the server validates them and
+replicates the result.
 
 ```gdscript
-class_name ServerAuthPlayer extends CharacterBody3D
+class_name ServerAuthPlayer
+extends CharacterBody3D
 
-@export var player_id: int = 0
-var _server := false
+const SPEED := 5.0
 
-func _ready():
-    if multiplayer.is_server():
-        _server = true
-        set_multiplayer_authority(1)
-    else:
-        # Client-owned players are predicted locally
-        set_multiplayer_authority(multiplayer.get_unique_id())
 
-# Client sends input to server
-func _input(event: InputEvent) -> void:
-    if not multiplayer.is_server():
-        rpc("rpc_request_move", event)
+func _physics_process(_delta: float) -> void:
+	if not multiplayer.is_server():
+		# Clients only report intent; the server owns the movement.
+		var input := Input.get_vector("move_left", "move_right", "move_forward", "move_back")
+		submit_input.rpc_id(1, input)
 
-# Server receives and validates input
-@rpc("authority")
-func rpc_request_move(event: InputEvent):
-    # Validate the input (check timing, etc.)
-    _process_input(event)
+
+@rpc("any_peer", "unreliable_ordered")
+func submit_input(input: Vector2) -> void:
+	if not multiplayer.is_server():
+		return
+	# Validate before applying: clamp the vector so a modified client cannot speed-hack.
+	var direction := input.limit_length(1.0)
+	velocity = Vector3(direction.x, 0.0, direction.y) * SPEED
+	move_and_slide()
 ```
 
 ### Client-Predictive Model
 
-Clients predict their own actions locally and correct on server acknowledgment.
+Clients apply their own input immediately and reconcile when the server's state arrives.
 
 ```gdscript
-class_name ClientPredictivePlayer extends CharacterBody3D
+class_name PredictedPlayer
+extends CharacterBody3D
 
-@export var prediction_enabled: bool = true
-var _input_buffer := []
-var _last_confirmed_input: int = 0
+var _pending_inputs: Array[Dictionary] = []
+var _sequence := 0
 
-func _physics_process(delta: float):
-    # Apply buffered inputs up to current state
-    for input_data in _input_buffer:
-        if input_data.sequence > _last_confirmed_input:
-            _apply_input(input_data)
-    
-    # Send position to server
-    rpc("rpc_update_position", global_position, rotation_degrees)
+
+func _physics_process(delta: float) -> void:
+	if not is_multiplayer_authority():
+		return
+	_sequence += 1
+	var input := Input.get_vector("move_left", "move_right", "move_forward", "move_back")
+	_pending_inputs.append({"seq": _sequence, "input": input})
+	_apply_input(input, delta)  # predict locally
+	submit_input.rpc_id(1, _sequence, input)
+
+
+@rpc("authority", "unreliable_ordered")
+func server_state(last_seq: int, server_position: Vector3) -> void:
+	# Snap to the server's answer, then replay inputs it has not seen yet.
+	global_position = server_position
+	_pending_inputs = _pending_inputs.filter(func(entry: Dictionary) -> bool: return entry["seq"] > last_seq)
+	for entry in _pending_inputs:
+		_apply_input(entry["input"], get_physics_process_delta_time())
+
+
+@rpc("any_peer", "unreliable_ordered")
+func submit_input(_seq: int, _input: Vector2) -> void:
+	pass  # the server simulates and answers with server_state.rpc_id(sender, ...)
+
+
+func _apply_input(input: Vector2, delta: float) -> void:
+	global_position += Vector3(input.x, 0.0, input.y) * 5.0 * delta
 ```
 
 ### When to Use Which
@@ -132,229 +171,162 @@ func _physics_process(delta: float):
 |-------|----------|
 | Server-authoritative | Competitive games, anti-cheat priority |
 | Client-predictive | Fast-paced action, smooth feel priority |
-| Hybrid (recommended) | Most multiplayer games |
-## Replication Patterns
+| Hybrid (recommended) | Most multiplayer games: predict the local player, trust the server |
 
-### rpc() — Remote Procedure Call
+## State Replication
 
-```gdscript
-# Call a method on all other nodes
-rpc("rpc_on_enemy_hit", damage, target_id)
+Godot 4 has no `rset()`; property replication is done by nodes.
 
-# With parameters
-@rpc("reliable")
-func rpc_spawn_pickup(pickup_type: String, position: Vector3):
-    var pickup = preload("res://scenes/pickups/" + pickup_type + ".tscn").instantiate()
-    pickup.global_position = position
-    get_tree().root.add_child(pickup)
-```
+### MultiplayerSynchronizer
 
-### rset() — Remote Set
-
-Set a property on remote nodes.
+Add a `MultiplayerSynchronizer` as a child of the replicated node and list the properties in its
+**Replication** panel, or configure it in code:
 
 ```gdscript
-# Set health bar on all clients
-rset("health", new_health)
-rset("max_health", max_health)
-rset("visible", true)
-
-# Bulk set with rset_group()
-rset_group("players", "set_state", state_name)
+func _ready() -> void:
+	var sync := MultiplayerSynchronizer.new()
+	sync.root_path = NodePath("..")
+	var config := SceneReplicationConfig.new()
+	config.add_property(NodePath(".:position"))
+	config.property_set_replication_mode(NodePath(".:position"), SceneReplicationConfig.REPLICATION_MODE_ALWAYS)
+	config.add_property(NodePath(".:health"))
+	config.property_set_replication_mode(NodePath(".:health"), SceneReplicationConfig.REPLICATION_MODE_ON_CHANGE)
+	sync.replication_config = config
+	add_child(sync)
 ```
 
-### rset_group() — Broadcast to Group
+The synchronizer sends from the node's multiplayer authority to everyone else. Give each player
+node its owner's peer id with `set_multiplayer_authority(peer_id)` when it spawns.
+
+### MultiplayerSpawner
+
+A `MultiplayerSpawner` replicates `add_child()`/`queue_free()` of listed scenes from the server
+to all clients:
 
 ```gdscript
-# Add nodes to a group for batch updates
-func _ready():
-    multiplayer.add_to_group("players")
+@onready var spawner: MultiplayerSpawner = $MultiplayerSpawner
 
-# Update all players at once
-func broadcast_position():
-    rset_group("players", "sync_position", global_position, rotation_degrees)
 
-# Server-only group
-func _ready():
-    if multiplayer.is_server():
-        add_to_group("server_only")
+func _ready() -> void:
+	spawner.spawn_path = NodePath("../Players")
+	spawner.add_spawnable_scene("res://scenes/player.tscn")
+	if multiplayer.is_server():
+		multiplayer.peer_connected.connect(_spawn_player)
+
+
+func _spawn_player(peer_id: int) -> void:
+	var player := preload("res://scenes/player.tscn").instantiate()
+	player.name = str(peer_id)  # same name on every peer keeps node paths in sync
+	get_node("../Players").add_child(player)
 ```
+
+### Never Trust RPC Arguments
+
+```gdscript
+const PICKUP_SCENES := {
+	"health": preload("res://scenes/pickups/health.tscn"),
+	"ammo": preload("res://scenes/pickups/ammo.tscn"),
+}
+
+
+@rpc("authority", "call_local", "reliable")
+func spawn_pickup(pickup_type: String, at: Vector3) -> void:
+	# Never build a load path from RPC arguments: the sender controls that string
+	# and would choose which resource you load. Look it up in a fixed table.
+	if not PICKUP_SCENES.has(pickup_type):
+		push_warning("Rejected unknown pickup type: %s" % pickup_type)
+		return
+	var pickup: Node3D = PICKUP_SCENES[pickup_type].instantiate()
+	pickup.position = at
+	get_tree().current_scene.add_child(pickup)
+```
+
+## Connection Management
 
 ### Networked Autoload
 
-Use autoloads for network-wide state.
-
 ```gdscript
-# NetworkManager.gd (Autoload)
-class_name NetworkManager extends Node
+# network_manager.gd (autoload "Network")
+extends Node
 
-signal player_connected(player_id: int)
-signal player_disconnected(player_id: int)
-signal game_started()
+signal player_connected(peer_id: int)
+signal player_disconnected(peer_id: int)
 
-var players := {}
+var players: Dictionary[int, String] = {}
 
-func _ready():
-    multiplayer.peer_connected.connect(_on_peer_connected)
-    multiplayer.peer_disconnected.connect(_on_peer_disconnected)
 
-func _on_peer_connected(id: int):
-    players[id] = PlayerInfo.new(id)
-    player_connected.emit(id)
+func _ready() -> void:
+	multiplayer.peer_connected.connect(_on_peer_connected)
+	multiplayer.peer_disconnected.connect(_on_peer_disconnected)
+	multiplayer.connected_to_server.connect(func() -> void: print("Connected as ", multiplayer.get_unique_id()))
+	multiplayer.connection_failed.connect(func() -> void: multiplayer.multiplayer_peer = null)
+	multiplayer.server_disconnected.connect(func() -> void: multiplayer.multiplayer_peer = null)
 
-func _on_peer_disconnected(id: int):
-    players.erase(id)
-    player_disconnected.emit(id)
-```
-## Connection Management
 
-### Server Setup
+func _on_peer_connected(peer_id: int) -> void:
+	players[peer_id] = "Player %d" % peer_id
+	player_connected.emit(peer_id)
 
-```gdscript
-class_name MultiplayerServer extends Node
 
-const PORT = 9000
-const MAX_PLAYERS = 16
-var server: HTTPServer
-
-func start_server():
-    var peer = ENetMultiplayerPeer.new()
-    peer.create_server(PORT, MAX_PLAYERS)
-    multiplayer.multiplayer_peer = peer
-    print("Server started on port ", PORT)
-
-func stop_server():
-    if multiplayer.multiplayer_peer:
-        multiplayer.multiplayer_peer.disconnect_from_server()
+func _on_peer_disconnected(peer_id: int) -> void:
+	players.erase(peer_id)
+	player_disconnected.emit(peer_id)
 ```
 
-### Client Connection
-
-```gdscript
-class_name MultiplayerClient extends Node
-
-signal connected
-signal connection_failed
-
-func connect_to_server(host: String, port: int):
-    var peer = ENetMultiplayerPeer.new()
-    var error = peer.create_client(host, port)
-    if error != OK:
-        connection_failed.emit()
-        return
-    
-    multiplayer.multiplayer_peer = peer
-    # Wait for server to assign unique ID
-    await get_tree().create_timer(0.5).timeout
-    if multiplayer.is_connected_to_server():
-        connected.emit()
-```
+Wait for `connected_to_server` instead of a timer — connection time depends on the network.
 
 ### Lag Compensation
 
 ```gdscript
-# Store player positions for rewind capability
-class_name PositionHistory extends Node
+# Keep recent positions so the server can rewind hit checks to what the shooter saw.
+class_name PositionHistory
+extends Node3D
 
-@export var history_length: int = 3.0
-var _history := []
+@export var history_seconds: float = 1.0
 
-func _physics_process(delta: float):
-    _history.push_back({
-        "position": global_position,
-        "rotation": rotation_degrees,
-        "time": Time.get_ticks_msec()
-    })
-    # Prune old entries
-    var cutoff = Time.get_ticks_msec() - int(history_length * 1000)
-    while _history.size() > 0 and _history[0].time < cutoff:
-        _history.pop_front()
+var _history: Array[Dictionary] = []
 
-func get_position_at(time_ms: int) -> Variant:
-    for entry in _history:
-        if entry.time >= time_ms:
-            return entry
-    return _history.back()
-```
-## Steam Frame Integration (Godot 4.7+)
 
-### Using Steam Networking Sockets
+func _physics_process(_delta: float) -> void:
+	var now := Time.get_ticks_msec()
+	_history.push_back({"position": global_position, "time": now})
+	var cutoff := now - int(history_seconds * 1000.0)
+	while not _history.is_empty() and _history[0]["time"] < cutoff:
+		_history.pop_front()
 
-```gdscript
-# Requires Steamworks SDK and godot-steam plugin
-func connect_steam_server(app_id: int, steam_id: String):
-    var peer = SteamMultiplayerPeer.new()
-    peer.create_client(steam_id)
-    multiplayer.multiplayer_peer = peer
+
+func get_position_at(time_ms: int) -> Vector3:
+	for entry in _history:
+		if entry["time"] >= time_ms:
+			return entry["position"]
+	return global_position
 ```
 
-### Frame-Synced Updates
-
-For competitive games requiring frame-accurate sync:
-
-```gdscript
-@export var tick_rate: int = 60
-var _tick_counter: int = 0
-
-func _physics_process(delta: float):
-    _tick_counter += 1
-    if _tick_counter % (int(60 / tick_rate)) == 0:
-        rpc("rpc_tick_update", _tick_counter, get_state_snapshot())
-```
-
-### Steam Lobby Integration
-
-```gdscript
-func create_lobby(max_players: int = 4):
-    # Create lobby via Steamworks API
-    var lobby_id = Steam.matchmaking.create_lobby(
-        max_players,
-        Steam.LobbyType.LobbyPrivate
-    )
-    return lobby_id
-
-func join_lobby(lobby_id: String):
-    Steam.matchmaking.join_lobby(lobby_id)
-```
 ## Best Practices
 
 ### Do
-- Use `@rpc("unreliable")` for frequent position updates — saves bandwidth
-- Validate all client input on the server before applying
-- Keep RPC payloads small — serialize only what changes
-- Use `multiplayer.is_server()` guards to prevent client-side authority bugs
-- Implement a heartbeat/ping system for connection quality monitoring
+- Use unreliable or `unreliable_ordered` RPCs for frequent position updates — saves bandwidth
+- Validate all client input on the server before applying it
+- Keep RPC payloads small — send only what changed
+- Guard server-only code with `multiplayer.is_server()`
+- Set `set_multiplayer_authority()` on every node a client controls
 
 ### Don't
-- Don't call `rpc()` in `_process` without throttling — floods the network
+- Don't call RPCs every frame without throttling — floods the network
 - Don't trust client-reported health/damage — always recalculate server-side
-- Don't send full state snapshots every frame — use delta compression
-- Don't forget `set_multiplayer_authority()` when spawning remote nodes
-- Don't mix reliable and unreliable RPCs for the same logical update
+- Don't send full state snapshots every frame — replicate on change
+- Don't pass objects (`InputEvent`, `Resource`) as RPC arguments — send plain values
+- Don't build resource paths from RPC arguments (see above)
 
-### Debugging Tips
+### Debugging
+- The editor's **Debugger → Network Profiler** shows RPC and synchronizer traffic per node
+- Run several instances locally with **Debug → Customize Run Instances**, or start extra processes with `godot --path <project>`
+- Log peers as they come and go:
+
+```gdscript
+multiplayer.peer_connected.connect(func(id: int) -> void: print("Peer connected: ", id))
+multiplayer.peer_disconnected.connect(func(id: int) -> void: print("Peer disconnected: ", id))
 ```
-# Enable network debugging in Project Settings:
-  network/enable_packet_logging = true
-  network/max_packet_size = 1400
 
-# Print all RPC traffic:
-multiplayer.peer_connected.connect(func(id): print("Peer connected: ", id))
-multiplayer.peer_disconnected.connect(func(id): print("Peer disconnected: ", id))
-```
-## MCP Bridge Tools (Optional — Live Editor Integration)
-
-When the MCP bridge is running (Phase 2), these tools enhance networking debugging:
-
-- **`network_peer_list`** — List connected peers and their unique IDs
-- **`rpc_trace`** — Log all RPC calls with sender/receiver info for debugging
-- **`network_stats`** — View bandwidth usage, packet loss, and latency metrics
-- **`lobby_inspect`** — Query Steam lobby state and player list
-
-> **Note:** MCP tools require the Godot editor to be running with the MCP plugin enabled. Skills work independently without the bridge.
-
-## References
-
-- [Multiplayer API Documentation](references/multiplayer-api.md)
-- [RPC Patterns Deep Dive](references/rpc-patterns.md)
-- [Authority Models Guide](references/authority-models.md)
+Steam lobbies and Steam networking are not part of Godot; they come from the third-party
+GodotSteam add-on.
